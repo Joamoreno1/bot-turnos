@@ -1,0 +1,8 @@
+python-telegram-bot>=21,<23
+faster-whisper>=1.0,<2
+google-api-python-client>=2,<3
+google-auth-oauthlib>=1,<2
+python-dotenv>=1,<2
+tzdata
+pytest
+av>=11,<19
