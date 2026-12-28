@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -48,6 +49,9 @@ DURACION = int(os.getenv("DURACION_MINUTOS", "50"))
 DURACION_PAREJA = int(os.getenv("DURACION_PAREJA_MINUTOS", "90"))
 MODELO = os.getenv("MODELO_WHISPER", "small")
 AUTORIZADOS = {int(x) for x in os.getenv("USUARIOS_AUTORIZADOS", "").split(",") if x.strip()}
+# A quién avisarle por Telegram cuando hay que renovar el permiso de Google.
+RESPONSABLE = int(os.getenv("RESPONSABLE_ID") or 0)
+RESPONSABLE_NOMBRE = os.getenv("RESPONSABLE_NOMBRE") or "quien mantiene el bot"
 PACIENTES = CARPETA / os.getenv("PACIENTES_ARCHIVO", "pacientes.csv")
 
 HORARIO_POR_DEFECTO = {
@@ -66,6 +70,7 @@ HORARIO = leer_horario(
 )
 MAX_BOTONES = 12
 MAX_SUGERENCIAS = 4
+AVISAR_CADA = timedelta(hours=12)  # Para no repetirle el aviso al responsable en cada mensaje.
 DIAS_BUSQUEDA = 60  # Hasta dónde mirar para encontrar el turno de un paciente.
 DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 ETIQUETAS = {"comodin": "comodín", "confianza": "de confianza", "normal": "", "fijo": "fijo"}
@@ -407,7 +412,54 @@ async def _editar_vencido(consulta) -> None:
         )
 
 
+async def avisar_responsable(app: Application, motivo: str) -> bool:
+    """Le cuenta al responsable que hay que renovar el permiso. False si no se pudo."""
+    if not RESPONSABLE:
+        log.warning("RESPONSABLE_ID está vacío: no hay a quién avisarle por Telegram.")
+        return False
+    ahora = datetime.now(ZONA)
+    ultimo = app.bot_data.get("ultimo_aviso_permiso")
+    if ultimo and ahora - ultimo < AVISAR_CADA:
+        return True
+    try:
+        await app.bot.send_message(
+            RESPONSABLE,
+            f"⚠️ El bot de turnos no puede usar Google Calendar.\n{motivo}\n\n"
+            "Para arreglarlo, en la computadora del bot corré:\npython calendario.py\n\n"
+            "No hace falta reiniciar el bot. Si pasa cada 7 días, la app de Google sigue en "
+            "modo de prueba: los pasos para cambiarlo están en el README.",
+        )
+    except TelegramError as error:  # Por ejemplo, si nunca le mandó /start al bot.
+        log.warning("No pude avisarle al responsable por Telegram: %s", error)
+        return False
+    app.bot_data["ultimo_aviso_permiso"] = ahora
+    return True
+
+
+async def revisar_permiso(app: Application) -> None:
+    """Al arrancar: si el permiso venció, avisa y sigue, para poder contestarle a ella."""
+    if not AUTORIZADOS:
+        return
+    try:
+        await asyncio.to_thread(calendario.credenciales)
+    except calendario.PermisoVencido as error:
+        log.error("%s El bot arranca igual, pero sin calendario. Corré: python calendario.py", error)
+        await avisar_responsable(app, str(error))
+
+
 async def ante_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, calendario.PermisoVencido):
+        log.error("%s Corré: python calendario.py", context.error)
+        avisado = await avisar_responsable(context.application, str(context.error))
+        if isinstance(update, Update) and update.effective_message:
+            pedido = (f"Ya le avisé a {RESPONSABLE_NOMBRE} para que lo arregle." if avisado
+                      else f"Avisale a {RESPONSABLE_NOMBRE} así lo arregla.")
+            await update.effective_message.reply_text(
+                "No puedo entrar a Google Calendar porque hay que renovar el permiso. No es por algo que "
+                f"hayas hecho.\n\n{pedido} Lo que no tenga un ✅ no quedó hecho: "
+                "pedímelo de nuevo cuando esté arreglado."
+            )
+        return
     log.error("Error atendiendo un mensaje", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message:
         await update.effective_message.reply_text(
@@ -416,7 +468,7 @@ async def ante_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 def crear_app(token: str) -> Application:
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(revisar_permiso).build()
     app.add_handler(CommandHandler("start", inicio))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, recibir_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, recibir_texto))
@@ -429,9 +481,7 @@ def main() -> None:
     token = os.getenv("TELEGRAM_TOKEN")
     if not token:
         raise SystemExit("Falta TELEGRAM_TOKEN en el archivo .env")
-    if AUTORIZADOS:
-        calendario.autorizar()
-    else:
+    if not AUTORIZADOS:
         log.warning("USUARIOS_AUTORIZADOS está vacío: el bot solo va a responder tu ID.")
     try:
         log.info("Pacientes cargados: %d", len(leer_fichas()))
