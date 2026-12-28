@@ -46,16 +46,15 @@ pip install -r requirements.txt
 
 ### 2. Google Calendar
 
-1. En [Google Cloud Console](https://console.cloud.google.com), creá un proyecto
-   y habilitá **Google Calendar API**.
-2. Configurá la pantalla de consentimiento OAuth como **externa** y agregá tu
-   cuenta de Gmail como usuario de prueba.
-3. Creá una credencial **ID de cliente de OAuth** de tipo **App de escritorio**,
-   descargá el JSON y guardalo en esta carpeta como `credentials.json`.
-4. Corré `python calendario.py` y aceptá el permiso en el navegador.
+Usá la cuenta de Google que tiene el calendario, o una que pueda modificarlo.
 
-Mientras la app de Google esté en modo de prueba, el permiso vence a los 7 días.
-Para que no pase, seguí los pasos de [Que el permiso no venza](#que-el-permiso-no-venza).
+1. Entrá al [modo Personal de Google](https://console.cloud.google.com/auth/overview/personal),
+   elegí el tipo de cliente **App de escritorio** (*Desktop app*), aceptá los términos y continuá.
+2. Antes de cerrar la ventana final, descargá el JSON: después no se puede volver a bajar.
+   Guardalo en esta carpeta como `credentials.json`.
+3. En ese mismo proyecto, habilitá
+   [Google Calendar API](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com).
+4. Corré `python calendario.py` y aceptá el permiso en el navegador con esa misma cuenta.
 
 Si el permiso vence, el bot lo explica en el chat en vez de fallar. Para que además le
 avise por Telegram a quien lo mantiene, poné su ID en `RESPONSABLE_ID` y su nombre en
@@ -72,27 +71,21 @@ El primer audio tarda más porque descarga el modelo de Whisper.
 
 ## Que el permiso no venza
 
-Hay que pasar la app de Google de «Prueba» a «En producción» una sola vez:
+En una app **externa** en modo de prueba, el permiso vence a los 7 días. En modo
+**Personal** no, y tampoco hay que publicar ni verificar la app. A cambio, solo puede
+autorizar la cuenta que la creó.
 
-1. Entrá a [Google Auth Platform → Audience](https://console.cloud.google.com/auth/audience)
-   con la cuenta dueña del proyecto y elegí el proyecto del bot arriba a la izquierda.
-2. En **Publishing status** (estado de publicación), tocá **Publish app** (publicar) y
-   confirmá si te lo pide. Tiene que quedar **In production** (en producción).
-3. En la computadora del bot, corré `python calendario.py` y aceptá el permiso de nuevo.
-   Hace falta porque el permiso que diste en modo de prueba conserva su vencimiento.
-4. Google puede avisar que no verificó la app. Es la tuya: tocá **Advanced**
-   (avanzado) y después **Go to (nombre de la app)**.
+Un proyecto externo no se puede convertir. Si ya tenías uno, repetí la sección
+[Google Calendar](#2-google-calendar) para crear uno nuevo y reemplazá `credentials.json`.
 
-Los nombres están en inglés, como en la ayuda de Google; en tu consola pueden aparecer
-traducidos.
+La otra opción es publicar la app externa, pero Google exige una página principal y una
+política de privacidad.
 
-No hace falta mandar la app a verificar: Google lo exceptúa para apps de menos de 100
-usuarios. El permiso igual se corta si lo revocás desde tu cuenta de Google o si el bot
-pasa seis meses sin usarse; en ese caso, repetí el paso 3.
+El permiso igual se corta si lo revocás desde tu cuenta de Google o si pasa seis meses sin
+usarse. En ese caso, corré `python calendario.py` de nuevo.
 
-Fuentes de Google: [público y estado de publicación](https://support.google.com/cloud/answer/15549945),
-[cuándo no hace falta verificar](https://support.google.com/cloud/answer/13464323),
-[el aviso de app sin verificar](https://developers.google.com/workspace/tasks/troubleshoot-authentication-authorization) y
+Fuentes de Google: [modo Personal](https://support.google.com/cloud/answer/15544987),
+[tipos de app y vencimiento](https://support.google.com/cloud/answer/15549945) y
 [por qué vence un permiso](https://developers.google.com/identity/protocols/oauth2#expiration).
 
 ## Tests
