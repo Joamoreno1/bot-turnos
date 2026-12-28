@@ -3,11 +3,11 @@
 No habla con Google ni con Telegram, así se puede testear con datos inventados.
 """
 
-import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from interprete import DIAS, _normalizar
+from nombres import Coincidencias, buscar, fichas_del_titulo, palabras
 
 MODALIDADES = {"online", "presencial"}
 # Para pacientes en otro huso horario: no proponer nada fuera de esta franja, en su hora.
@@ -117,46 +117,56 @@ def turnos_libres(
     return libres
 
 
-def _palabras(texto: str) -> set[str]:
-    return set(re.findall(r"\w+", _normalizar(texto)))
+def turnos_de(paciente: str, eventos, origen: date | None, zona) -> Coincidencias:
+    """Turnos que pueden ser de ese paciente, aunque el nombre esté incompleto o mal transcripto."""
+    del_dia = [e for e in eventos if origen is None or e.inicio.astimezone(zona).date() == origen]
+    return buscar(paciente, del_dia, lambda e: e.titulo)
 
 
-def turnos_de(paciente: str, eventos, origen: date | None, zona) -> list:
-    """Turnos cuyo título contiene todas las palabras del nombre."""
-    buscadas = _palabras(paciente)
-    return [
-        e for e in eventos
-        if buscadas <= _palabras(e.titulo)
-        and (origen is None or e.inicio.astimezone(zona).date() == origen)
-    ]
+def un_turno_por_persona(eventos, fichas) -> list:
+    """El primer turno de cada persona. Si un título puede ser de varias, deja todos los suyos."""
+    vistos, resultado = set(), []
+    for e in eventos:
+        clave = e.id if len(fichas_del_titulo(e.titulo, fichas).lista) > 1 else palabras(e.titulo)
+        if clave not in vistos:
+            vistos.add(clave)
+            resultado.append(e)
+    return resultado
 
 
-def ficha_del_turno(titulo: str, fichas):
-    """La ficha cuyo nombre completo aparece en el título del evento."""
-    palabras = _palabras(titulo)
-    candidatas = [f for f in fichas if _palabras(f.nombre) <= palabras]
-    return max(candidatas, key=lambda f: len(_palabras(f.nombre)), default=None)
+def fichas_del_turno(titulo: str, fichas, dicho: str | None = None) -> Coincidencias:
+    """De quién puede ser el turno. Lo que ella dijo ayuda: «Ana Gómez» descarta a «Ana Ruiz»."""
+    posibles = fichas_del_titulo(titulo, fichas)
+    if dicho is None:
+        return posibles
+    return Coincidencias(buscar(dicho, posibles.lista, lambda f: f.nombre).lista, posibles.seguras)
 
 
-def ficha_por_nombre(nombre: str, fichas):
-    """La única ficha que contiene lo que se dijo ("Ana" encuentra a "Ana Gómez")."""
-    buscadas = _palabras(nombre)
-    candidatas = [f for f in fichas if buscadas <= _palabras(f.nombre)]
-    return candidatas[0] if len(candidatas) == 1 else None
+def fichas_por_nombre(nombre: str, fichas) -> Coincidencias:
+    """Las fichas que pueden ser de quien se nombró («Ana» encuentra a «Ana Gómez»)."""
+    return buscar(nombre, fichas, lambda f: f.nombre)
 
 
-def sugerir_adelantos(eventos, hueco: datetime, fichas, horario: Horario, ahora: datetime):
+def hay_que_preguntar(posibles: Coincidencias) -> bool:
+    """Con varios candidatos, o uno que solo se parece, decide ella."""
+    return len(posibles.lista) > 1 or (bool(posibles.lista) and not posibles.seguras)
+
+
+def sugerir_adelantos(eventos, hueco: datetime, fichas, horario: Horario, ahora: datetime, elegidas=None):
     """A quién de más tarde conviene pasar al hueco para terminar el día antes.
 
-    Devuelve las sugerencias, de la que más adelanta la salida a la que menos, y los
-    descartados como (evento, ficha, motivo).
+    Devuelve las sugerencias, de la que más adelanta la salida a la que menos; los
+    descartados como (evento, ficha, motivo); y los dudosos como (evento, fichas posibles),
+    cuando no se sabe de quién es el turno. `elegidas` tiene lo que ella ya aclaró:
+    {id del evento: ficha, o None si no es ninguna}.
     """
+    elegidas = elegidas or {}
     zona = ahora.tzinfo
     del_dia = [e for e in eventos if e.inicio.astimezone(zona).date() == hueco.astimezone(zona).date()]
     if not del_dia or hueco <= ahora:
-        return [], []
+        return [], [], []
     termina = max(e.fin for e in del_dia)
-    sugerencias, descartados = [], []
+    sugerencias, descartados, dudosos = [], [], []
     for e in del_dia:
         if e.inicio <= hueco:
             continue
@@ -166,7 +176,14 @@ def sugerir_adelantos(eventos, hueco: datetime, fichas, horario: Horario, ahora:
         if (ahorro <= timedelta(0) or se_pisa(hueco, nuevo_fin, resto)
                 or not dentro_del_horario(hueco, nuevo_fin, horario, zona)):
             continue  # Moverlo no la deja irse antes, o no entra.
-        ficha = ficha_del_turno(e.titulo, fichas)
+        if e.id in elegidas:
+            ficha = elegidas[e.id]
+        else:
+            posibles = fichas_del_turno(e.titulo, fichas)
+            if hay_que_preguntar(posibles):
+                dudosos.append((e, posibles.lista))
+                continue
+            ficha = posibles.lista[0] if posibles.lista else None
         motivo = "tiene horario fijo" if ficha and ficha.flexibilidad == "fijo" else admite(
             ficha, hueco, nuevo_fin, horario, zona
         )
@@ -175,7 +192,7 @@ def sugerir_adelantos(eventos, hueco: datetime, fichas, horario: Horario, ahora:
         else:
             sugerencias.append(Sugerencia(e, ficha, hueco, ahorro))
     sugerencias.sort(key=lambda s: (-s.ahorro, flexibilidad(s.ficha, s.inicio, ahora)))
-    return sugerencias, descartados
+    return sugerencias, descartados, dudosos
 
 
 def flexibilidad(ficha, inicio: datetime, ahora: datetime) -> int:

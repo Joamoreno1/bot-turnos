@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from itertools import groupby
@@ -28,16 +29,19 @@ import pacientes
 from agenda import (
     admite,
     dentro_del_horario,
-    ficha_del_turno,
-    ficha_por_nombre,
+    fichas_del_turno,
+    fichas_por_nombre,
     flexibilidad,
+    hay_que_preguntar,
     leer_horario,
     se_pisa,
     sugerir_adelantos,
     turnos_de,
     turnos_libres,
+    un_turno_por_persona,
 )
 from interprete import PedidoIncompleto, interpretar
+from nombres import palabras
 
 CARPETA = Path(__file__).parent
 load_dotenv(CARPETA / ".env")
@@ -87,6 +91,13 @@ class Propuesta:
     acepta_superposicion: bool = False
 
 
+@dataclass(frozen=True)
+class Pregunta:
+    """Se preguntó de quién se habla. Elegir no cambia nada: solo sigue con el pedido."""
+    opciones: list[tuple[str, object]]  # (texto del botón, lo que significa)
+    seguir: Callable[[object], Awaitable[None]]
+
+
 # ---------- Textos ----------
 
 def fecha_hora(t: datetime) -> str:
@@ -111,8 +122,18 @@ def lista_por_dia(turnos: list[datetime]) -> str:
     )
 
 
+def nombre_en_calendario(evento) -> str:
+    return evento.titulo.removeprefix("Turno: ")
+
+
 def nombre_de(evento, ficha) -> str:
-    return ficha.nombre if ficha else evento.titulo.removeprefix("Turno: ")
+    return ficha.nombre if ficha else nombre_en_calendario(evento)
+
+
+def nombre_aclarado(evento, ficha) -> str:
+    """El nombre de la ficha y, si en el calendario figura distinto, también ese."""
+    nombre, escrito = nombre_de(evento, ficha), nombre_en_calendario(evento)
+    return nombre if palabras(nombre) == palabras(escrito) else f"{nombre} (en el calendario: «{escrito}»)"
 
 
 def duracion_de(ficha) -> timedelta:
@@ -190,22 +211,13 @@ def leer_fichas() -> list:
     return pacientes.cargar(PACIENTES, ZONA)
 
 
-async def encontrar_turno(responder, pedido, ahora: datetime):
-    """El próximo turno del paciente (del día pedido, si lo dijo), o None tras avisar."""
+async def buscar_turnos(pedido, fichas, ahora: datetime):
+    """El próximo turno de cada persona que puede ser la nombrada (del día pedido, si lo dijo)."""
     proximos = await leer_eventos(ahora, ahora + timedelta(days=DIAS_BUSQUEDA))
-    encontrados = turnos_de(pedido.paciente, proximos, pedido.origen, ZONA)
     if pedido.accion == "cancelar" and pedido.inicio:
-        encontrados = [e for e in encontrados if e.inicio == pedido.inicio]
-    if not encontrados:
-        cuando = f" el {pedido.origen:%d/%m}" if pedido.origen else ""
-        await responder(f"No encontré ningún turno de {pedido.paciente}{cuando}.")
-        return None
-    titulos = sorted({e.titulo for e in encontrados})
-    if len(titulos) > 1:
-        await responder("Encontré más de uno:\n" + "\n".join(titulos) +
-                        "\nDecímelo de nuevo con nombre y apellido.")
-        return None
-    return encontrados[0]
+        proximos = [e for e in proximos if e.inicio == pedido.inicio]
+    encontrados = turnos_de(pedido.paciente, proximos, pedido.origen, ZONA)
+    return un_turno_por_persona(encontrados.lista, fichas), encontrados.seguras
 
 
 async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: str) -> None:
@@ -221,24 +233,63 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
         await responder(f"Hay un error en la planilla de pacientes:\n{error}")
         return
 
-    if pedido.accion == "cancelar":
-        evento = await encontrar_turno(responder, pedido, ahora)
-        if evento:
-            await ofrecer(responder, context,
-                          f"¿Cancelo este turno?\n\n{evento.titulo}\n{fecha_hora(evento.inicio).capitalize()}",
-                          Propuesta("cancelar", evento.titulo, [evento.inicio], evento.fin - evento.inicio, evento))
+    if pedido.accion in ("cancelar", "mover"):
+        turnos, seguros = await buscar_turnos(pedido, fichas, ahora)
+        if not turnos:
+            cuando = f" el {pedido.origen:%d/%m}" if pedido.origen else ""
+            await responder(f"No encontré ningún turno de {pedido.paciente}{cuando}.")
+        elif len(turnos) == 1:
+            aviso = "" if seguros else (
+                f"⚠️ No encontré «{pedido.paciente}» tal cual. Fijate si es este turno.\n\n")
+            await seguir_con_turno(responder, context, pedido, fichas, turnos[0], aviso)
+        else:
+            await preguntar(
+                responder, context, f"¿Cuál es el turno de {pedido.paciente}?",
+                [(f"{nombre_en_calendario(e)}, {fecha_hora(e.inicio)}", e) for e in turnos],
+                lambda evento: seguir_con_turno(responder, context, pedido, fichas, evento),
+            )
         return
 
-    evento, encabezado = None, ""
-    if pedido.accion == "mover":
-        evento = await encontrar_turno(responder, pedido, ahora)
-        if evento is None:
-            return
-        ficha = ficha_del_turno(evento.titulo, fichas)
-        paciente, duracion = nombre_de(evento, ficha), evento.fin - evento.inicio
-        encabezado = f"{evento.titulo}\nAhora: {fecha_hora(evento.inicio)}\n\n"
+    if not pedido.paciente:
+        await ofrecer_horarios(responder, context, pedido, None)
+        return
+    await con_ficha(
+        responder, context, f"¿Quién es {pedido.paciente}?", fichas_por_nombre(pedido.paciente, fichas),
+        lambda ficha: ofrecer_horarios(responder, context, pedido, ficha),
+    )
+
+
+async def seguir_con_turno(responder, context, pedido, fichas, evento, aviso: str = "") -> None:
+    """Ya se sabe qué turno es: pide confirmación para cancelarlo u ofrece adónde moverlo."""
+    if pedido.accion == "cancelar":
+        await ofrecer(responder, context,
+                      f"{aviso}¿Cancelo este turno?\n\n{evento.titulo}\n{fecha_hora(evento.inicio).capitalize()}",
+                      Propuesta("cancelar", evento.titulo, [evento.inicio], evento.fin - evento.inicio, evento))
+        return
+    await con_ficha(
+        responder, context, f"¿De quién es el turno «{evento.titulo}» del {fecha_hora(evento.inicio)}?",
+        fichas_del_turno(evento.titulo, fichas, pedido.paciente),
+        lambda ficha: ofrecer_horarios(responder, context, pedido, ficha, evento, aviso),
+    )
+
+
+async def con_ficha(responder, context, pregunta: str, posibles, seguir) -> None:
+    """Sigue con la ficha del paciente, o con None si no tiene. Si hay dudas, pregunta."""
+    if hay_que_preguntar(posibles):
+        opciones = [(f.nombre, f) for f in posibles.lista]
+        await preguntar(responder, context, pregunta, opciones, seguir, ("Otra persona", None))
     else:
-        ficha = ficha_por_nombre(pedido.paciente, fichas) if pedido.paciente else None
+        await seguir(posibles.lista[0] if posibles.lista else None)
+
+
+async def ofrecer_horarios(responder, context, pedido, ficha, evento=None, aviso_nombre: str = "") -> None:
+    """Pide confirmación si dijo la hora; si no, muestra los huecos."""
+    ahora = datetime.now(ZONA)
+    encabezado = ""
+    if evento:
+        paciente, duracion = nombre_de(evento, ficha), evento.fin - evento.inicio
+        encabezado = f"{aviso_nombre}{evento.titulo}\nAhora: {fecha_hora(evento.inicio)}\n\n"
+    else:
         paciente = ficha.nombre if ficha else pedido.paciente
         duracion = duracion_de(ficha)
 
@@ -288,10 +339,21 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
                   Propuesta("mover" if evento else "agendar", paciente, libres[:MAX_BOTONES], duracion, evento))
 
 
-def guardar(context, propuesta: Propuesta) -> str:
+def guardar(context, propuesta: Propuesta | Pregunta) -> str:
     clave = uuid4().hex[:12]
     context.user_data.setdefault("pendientes", {})[clave] = propuesta
     return clave
+
+
+async def preguntar(responder, context, texto: str, opciones, seguir, ninguna=None) -> None:
+    """Un botón por candidato. `ninguna` es la opción de que no sea ninguno de ellos."""
+    if len(opciones) > MAX_BOTONES:
+        texto += "\nSon muchos: te muestro los primeros. Si no está, decímelo con nombre, apellido y día."
+    opciones = opciones[:MAX_BOTONES] + ([ninguna] if ninguna else [])
+    clave = guardar(context, Pregunta(opciones, seguir))
+    filas = [[InlineKeyboardButton(boton, callback_data=f"{clave}:{i}")] for i, (boton, _) in enumerate(opciones)]
+    filas.append([InlineKeyboardButton("Dejarlo así", callback_data=f"{clave}:no")])
+    await responder(texto, reply_markup=InlineKeyboardMarkup(filas))
 
 
 async def ofrecer(responder, context, texto: str, propuesta: Propuesta) -> None:
@@ -320,6 +382,9 @@ async def responder_boton(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     propuesta = pendientes.pop(clave, None)
     if propuesta is None:
         return await _editar_vencido(consulta)
+    if isinstance(propuesta, Pregunta):
+        await responder_pregunta(consulta, pendientes, clave, propuesta, eleccion)
+        return
     if eleccion == "no":
         await consulta.edit_message_text("Listo, no cambié nada.")
         return
@@ -355,8 +420,25 @@ async def responder_boton(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await consulta.edit_message_text(f"{hecho} {fecha_hora(inicio)}\n\n{link}")
 
 
-async def sugerir(responder, context, cancelado: calendario.Evento) -> None:
-    """Después de una cancelación: a quién adelantar para terminar antes ese día."""
+async def responder_pregunta(consulta, pendientes, clave: str, pregunta: Pregunta, eleccion: str) -> None:
+    if eleccion == "no":
+        await consulta.edit_message_text("Listo, lo dejo así.")
+        return
+    boton, valor = pregunta.opciones[int(eleccion)]
+    try:
+        await pregunta.seguir(valor)
+    except Exception:
+        pendientes[clave] = pregunta  # Así puede volver a tocar el botón.
+        raise
+    await consulta.edit_message_text(f"Elegiste: {boton}")
+
+
+async def sugerir(responder, context, cancelado: calendario.Evento, elegidas=None) -> None:
+    """Después de una cancelación: a quién adelantar para terminar antes ese día.
+
+    Si no se sabe de quién es un turno, primero pregunta; `elegidas` guarda lo que respondió.
+    """
+    elegidas = elegidas or {}
     ahora = datetime.now(ZONA)
     try:
         fichas = leer_fichas()
@@ -368,7 +450,19 @@ async def sugerir(responder, context, cancelado: calendario.Evento) -> None:
         datetime.combine(dia, time.min, tzinfo=ZONA),
         datetime.combine(dia + timedelta(days=1), time.min, tzinfo=ZONA),
     )
-    sugerencias, descartados = sugerir_adelantos(eventos, cancelado.inicio, fichas, HORARIO, ahora)
+    sugerencias, descartados, dudosos = sugerir_adelantos(
+        eventos, cancelado.inicio, fichas, HORARIO, ahora, elegidas)
+    if dudosos:
+        evento, posibles = dudosos[0]
+        await preguntar(
+            responder, context,
+            "Para ver si conviene adelantarlo: "
+            f"¿de quién es el turno «{evento.titulo}» del {fecha_hora(evento.inicio)}?",
+            [(f.nombre, f) for f in posibles],
+            lambda ficha: sugerir(responder, context, cancelado, {**elegidas, evento.id: ficha}),
+            ("Otra persona", None),
+        )
+        return
 
     lineas, filas = [], []
     if sugerencias:
@@ -381,7 +475,7 @@ async def sugerir(responder, context, cancelado: calendario.Evento) -> None:
         if s.ficha and flexibilidad(s.ficha, s.inicio, ahora) != 0 and s.ficha.flexibilidad == "comodin":
             etiqueta = "comodín, pero faltan menos de 24 h"
         lineas.append(
-            f"{n}. {nombre}: de las {s.evento.inicio.astimezone(ZONA):%H:%M} a las {s.inicio:%H:%M}"
+            f"{n}. {nombre_aclarado(s.evento, s.ficha)}: de las {s.evento.inicio.astimezone(ZONA):%H:%M} a las {s.inicio:%H:%M}"
             f"{hora_alla(s.inicio, s.ficha)}. Terminás {tiempo(s.ahorro)} antes"
             + (f" · {etiqueta}" if etiqueta else "") + "."
         )
@@ -393,7 +487,7 @@ async def sugerir(responder, context, cancelado: calendario.Evento) -> None:
         filas.append(fila)
     if descartados:
         lineas.append("\nDescarté: " + "; ".join(
-            f"{nombre_de(e, f)} ({motivo})" for e, f, motivo in descartados))
+            f"{nombre_aclarado(e, f)}: {motivo}" for e, f, motivo in descartados))
     if sugerencias:
         lineas.append("\nPrimero hablá con el paciente; cuando te confirme, tocá «Pasar a…».")
     await responder("\n".join(lineas), reply_markup=InlineKeyboardMarkup(filas) if filas else None)

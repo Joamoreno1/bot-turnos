@@ -17,8 +17,12 @@ pacientes: le manda un audio por Telegram y el bot consulta su Google Calendar.
 2. `transcripcion.py` pasa el audio a texto con Whisper, en la propia computadora.
 3. `interprete.py` saca acción, paciente, día y hora con reglas, sin IA externa.
 4. `agenda.py` calcula los huecos, encuentra el turno de cada paciente y decide a quién adelantar.
-5. `pacientes.py` lee las fichas de `pacientes.csv`.
-6. `calendario.py` lee, crea y mueve eventos en Google Calendar.
+5. `nombres.py` reconoce nombres mal transcriptos o incompletos.
+6. `pacientes.py` lee las fichas de `pacientes.csv`.
+7. `calendario.py` lee, crea y mueve eventos en Google Calendar.
+
+Si dice «Jiménez» y en el calendario figura «Giménez», o si el turno dice solo «Ana», igual
+lo encuentra. Cuando puede ser más de una persona, muestra un botón por cada una y elige ella.
 
 Nada cambia sin que ella toque un botón, y solo responden los usuarios autorizados.
 
@@ -74,7 +78,7 @@ Si no existe, el bot anda igual, sin filtrar por paciente.
 
 | Columna | Valores | Vacío = |
 | --- | --- | --- |
-| nombre | Como figura en el título del turno | (obligatorio) |
+| nombre | Nombre y apellido; en el turno puede estar incompleto | (obligatorio) |
 | modalidad | presencial, online | presencial |
 | zona_horaria | `Europe/Madrid`, `America/Mexico_City`... | Argentina |
 | tipo | individual, pareja (dura `DURACION_PAREJA_MINUTOS`) | individual |
@@ -101,7 +105,8 @@ datos clínicos en la planilla.
 
 ## Limitaciones
 
-- Encuentra al paciente por el título del evento, así que el nombre tiene que estar ahí.
+- Encuentra al paciente por el título del evento, así que al menos una parte del nombre tiene
+  que estar ahí. Si dice «Ana primera vez» y la ficha es «Ana Gómez», no los relaciona.
 - Ignora los eventos de día completo: unas vacaciones cargadas así no bloquean turnos.
 - Si el turno se repite todas las semanas, mueve solo esa vez.
 - «A las 4», sin aclarar, se toma como las 16. Entre la 1 y las 7 asume la tarde.
