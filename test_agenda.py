@@ -1,7 +1,15 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from agenda import admite, leer_horario, sugerir_adelantos, turnos_de, turnos_libres
+from agenda import (
+    admite,
+    fichas_del_turno,
+    leer_horario,
+    sugerir_adelantos,
+    turnos_de,
+    turnos_libres,
+    un_turno_por_persona,
+)
 from calendario import Evento
 from pacientes import Ficha, leer_disponibilidad
 
@@ -73,8 +81,8 @@ def test_respeta_la_hora_del_extranjero():
 
 
 def test_busca_por_palabra_completa_y_sin_tildes():
-    assert [e.inicio.day for e in turnos_de("Juan Perez", EVENTOS, None, ZONA)] == [22, 29]
-    assert [e.inicio.day for e in turnos_de("Juan", EVENTOS, date(2026, 12, 29), ZONA)] == [29]
+    assert [e.inicio.day for e in turnos_de("Juan Perez", EVENTOS, None, ZONA).lista] == [22, 29]
+    assert [e.inicio.day for e in turnos_de("Juan", EVENTOS, date(2026, 12, 29), ZONA).lista] == [29]
 
 
 # Miércoles 23: se cancela el turno de las 11 y quedan estos.
@@ -90,23 +98,57 @@ HUECO = datetime(2026, 12, 23, 11, tzinfo=ZONA)
 
 def test_adelanta_al_ultimo_para_terminar_antes():
     fichas = [ficha("Laura Paz", "confianza")]
-    sugerencias, _ = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
+    sugerencias, _, _ = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
     assert [(s.evento.titulo, s.ahorro) for s in sugerencias] == [("Turno: Laura Paz", timedelta(hours=1))]
 
 
 def test_descarta_fijos_y_los_que_no_pueden():
     fichas = [ficha("Laura Paz", "comodin", disponibilidad="miércoles 14-16")]
-    sugerencias, descartados = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
+    sugerencias, descartados, _ = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
     assert sugerencias == []
     assert [(e.titulo, motivo) for e, _, motivo in descartados] == [("Turno: Laura Paz", "no puede en ese horario")]
 
     fichas = [ficha("Laura Paz", "fijo")]
-    _, descartados = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
+    _, descartados, _ = sugerir_adelantos(MIERCOLES, HUECO, fichas, HORARIO, AHORA)
     assert descartados[0][2] == "tiene horario fijo"
 
 
 def test_una_pareja_no_entra_en_un_hueco_chico():
     pareja = evento("Turno: Lucía y Martín", 23, (14, 30), 90)
     dia = [MIERCOLES[0], MIERCOLES[1], evento("Turno: Otro", 23, (12, 0)), pareja]
-    sugerencias, _ = sugerir_adelantos(dia, HUECO, [], HORARIO, AHORA)
+    sugerencias, _, _ = sugerir_adelantos(dia, HUECO, [], HORARIO, AHORA)
     assert sugerencias == []
+
+
+def test_reconoce_al_fijo_aunque_el_turno_diga_solo_el_nombre():
+    dia = [*MIERCOLES[:4], evento("Ana", 23, (15, 0))]
+    sugerencias, descartados, dudosos = sugerir_adelantos(
+        dia, HUECO, [ficha("Ana Gómez", "fijo")], HORARIO, AHORA)
+    assert (sugerencias, dudosos) == ([], [])
+    assert [(f.nombre, motivo) for _, f, motivo in descartados] == [("Ana Gómez", "tiene horario fijo")]
+
+
+def test_si_el_turno_puede_ser_de_dos_no_sugiere_hasta_que_ella_elija():
+    ana = evento("Ana", 23, (15, 0))
+    dia = [*MIERCOLES[1:4], ana]
+    gomez, ruiz = ficha("Ana Gómez", "fijo"), ficha("Ana Ruiz", "comodin")
+    sugerencias, descartados, dudosos = sugerir_adelantos(dia, HUECO, [gomez, ruiz], HORARIO, AHORA)
+    assert (sugerencias, descartados, dudosos) == ([], [], [(ana, [gomez, ruiz])])
+
+    sugerencias, _, _ = sugerir_adelantos(dia, HUECO, [gomez, ruiz], HORARIO, AHORA, {ana.id: ruiz})
+    assert [s.ficha for s in sugerencias] == [ruiz]
+    _, descartados, _ = sugerir_adelantos(dia, HUECO, [gomez, ruiz], HORARIO, AHORA, {ana.id: gomez})
+    assert descartados == [(ana, gomez, "tiene horario fijo")]
+
+
+def test_un_turno_por_persona():
+    turnos = [evento("Turno: Ana", 22, (9, 0)), evento("ana", 23, (9, 0)), evento("Ana Paz", 23, (10, 0))]
+    assert un_turno_por_persona(turnos, []) == [turnos[0], turnos[2]]
+    # Con dos Anas en las fichas, cada turno "Ana" puede ser de cualquiera.
+    assert un_turno_por_persona(turnos, [ficha("Ana Gómez"), ficha("Ana Ruiz")]) == turnos
+
+
+def test_lo_que_ella_dijo_aclara_de_quien_es_el_turno():
+    fichas = [ficha("Ana Gómez"), ficha("Ana Ruiz")]
+    assert fichas_del_turno("Turno: Ana", fichas, "Ana").lista == fichas
+    assert fichas_del_turno("Turno: Ana", fichas, "Ana Ruiz").lista == [fichas[1]]
