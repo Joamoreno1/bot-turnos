@@ -85,3 +85,64 @@ def test_cancelar(texto, paciente, origen, inicio):
     p = interpretar(texto, AHORA)
     assert (p.accion, p.paciente, p.origen and f"{p.origen:%m-%d}", p.inicio and f"{p.inicio:%m-%d %H:%M}") == (
         "cancelar", paciente, origen, inicio)
+
+
+# Martes 22 de diciembre de 2026: "el martes" puede ser hoy o el 29.
+MARTES = AHORA.replace(day=22)
+
+
+@pytest.mark.parametrize("texto, accion, paciente, origen, otra_fecha, inicio", [
+    ("Me canceló Juan el martes", "cancelar", "Juan", "12-22", "12-29", None),
+    ("Me canceló Juan este martes", "cancelar", "Juan", "12-22", "12-29", None),
+    ("Me canceló Juan el martes a las 4", "cancelar", "Juan", "12-22", "12-29", "12-22 16:00"),
+    ("Pasá a Juan del martes al jueves", "mover", "Juan", "12-22", "12-29", None),
+    # Si lo aclara, no hay duda.
+    ("Me canceló Juan hoy", "cancelar", "Juan", "12-22", None, None),
+    ("Me canceló Juan hoy martes", "cancelar", "Juan", "12-22", None, None),
+    ("Me canceló Juan el martes que viene", "cancelar", "Juan", "12-29", None, None),
+    ("Me canceló Juan el próximo martes", "cancelar", "Juan", "12-29", None, None),
+    ("Me canceló Juan el martes de la semana que viene", "cancelar", "Juan", "12-29", None, None),
+    ("Me canceló Juan el martes 22", "cancelar", "Juan", "12-22", None, None),
+    ("Me canceló Juan el martes 29", "cancelar", "Juan", "12-29", None, None),
+    ("Pasá a Juan del martes que viene al jueves", "mover", "Juan", "12-29", None, None),
+    ("Pasá a Juan de hoy al jueves", "mover", "Juan", "12-22", None, None),
+    # Otro día de la semana sigue siendo el próximo.
+    ("Me canceló Juan el jueves", "cancelar", "Juan", "12-24", None, None),
+])
+def test_hoy_o_la_semana_proxima(texto, accion, paciente, origen, otra_fecha, inicio):
+    p = interpretar(texto, MARTES)
+    assert (p.accion, p.paciente, f"{p.origen:%m-%d}", p.otra_fecha and f"{p.otra_fecha:%m-%d}") == (
+        accion, paciente, origen, otra_fecha)
+    if accion == "cancelar":
+        assert (p.inicio and f"{p.inicio:%m-%d %H:%M}") == inicio
+
+
+@pytest.mark.parametrize("texto, desde, hasta, momento, otra_fecha", [
+    ("¿Qué turnos tengo mañana?", "12-23", "12-23", None, None),
+    ("Hola, decime qué turnos tengo hoy", "12-22", "12-22", None, None),
+    ("¿Qué tengo mañana a la tarde?", "12-23", "12-23", "tarde", None),
+    ("¿A quién tengo el jueves?", "12-24", "12-24", None, None),
+    ("¿Quién viene mañana?", "12-23", "12-23", None, None),
+    ("¿Cuántos pacientes tengo el viernes?", "12-25", "12-25", None, None),
+    ("Mostrame los turnos del jueves", "12-24", "12-24", None, None),
+    ("¿Tengo turnos mañana?", "12-23", "12-23", None, None),
+    ("¿Qué turnos tengo la semana que viene?", "12-28", "01-03", None, None),
+    ("¿Qué turnos tengo?", "12-22", "12-29", None, None),
+    ("¿Qué turnos tengo el martes?", "12-22", "12-22", None, "12-29"),
+])
+def test_consulta_de_turnos(texto, desde, hasta, momento, otra_fecha):
+    p = interpretar(texto, MARTES)
+    assert (p.accion, p.paciente, p.inicio) == ("turnos", None, None)
+    assert (f"{p.desde:%m-%d}", f"{p.hasta:%m-%d}", p.momento, p.otra_fecha and f"{p.otra_fecha:%m-%d}") == (
+        desde, hasta, momento, otra_fecha)
+
+
+@pytest.mark.parametrize("texto", [
+    "Tengo un turno para Ana mañana a las 10",
+    "Agendá a Ana mañana a las 10",
+    "Anotame a Ana el miércoles que viene a las 10",
+    "Quiero un turno para Ana mañana a las 10",
+])
+def test_no_confunde_agendar_con_consultar(texto):
+    p = interpretar(texto, MARTES)
+    assert (p.accion, f"{p.inicio:%m-%d %H:%M}") == ("agendar", "12-23 10:00")

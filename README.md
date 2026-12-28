@@ -5,6 +5,7 @@ pacientes: le manda un audio por Telegram y el bot consulta su Google Calendar.
 
 - «Me canceló Juan Pérez el martes» → cancela el turno y le sugiere a quién adelantar
   para terminar antes, con un botón que abre su WhatsApp con el mensaje escrito.
+- «¿Qué turnos tengo mañana?» → le lista los turnos agendados ese día.
 - «¿Qué huecos tengo el jueves a la tarde?» → le lista los horarios libres.
 - «Reagendame a Juan Pérez para la semana que viene» → encuentra su turno y le ofrece
   los huecos en botones.
@@ -19,6 +20,9 @@ pacientes: le manda un audio por Telegram y el bot consulta su Google Calendar.
 4. `agenda.py` calcula los huecos, encuentra el turno de cada paciente y decide a quién adelantar.
 5. `pacientes.py` lee las fichas de `pacientes.csv`.
 6. `calendario.py` lee, crea y mueve eventos en Google Calendar.
+
+Si hoy es martes y dice «me canceló Juan el martes», puede ser el turno de hoy o el de la
+semana que viene. Si Juan tiene los dos, el bot le pregunta cuál antes de pedir la confirmación.
 
 Nada cambia sin que ella toque un botón, y solo responden los usuarios autorizados.
 

@@ -131,6 +131,15 @@ def turnos_de(paciente: str, eventos, origen: date | None, zona) -> list:
     ]
 
 
+def turnos_del_dia(eventos, dia: date, momento: str | None, zona) -> list:
+    """Lo agendado ese día y, si se pidió, solo a la mañana, a la tarde o a la noche."""
+    return [
+        e for e in eventos
+        if e.inicio.astimezone(zona).date() == dia
+        and _en_momento(e.inicio.astimezone(zona).hour, momento)
+    ]
+
+
 def ficha_del_turno(titulo: str, fichas):
     """La ficha cuyo nombre completo aparece en el título del evento."""
     palabras = _palabras(titulo)
