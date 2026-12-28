@@ -36,9 +36,10 @@ from agenda import (
     se_pisa,
     sugerir_adelantos,
     turnos_de,
+    turnos_del_dia,
     turnos_libres,
 )
-from interprete import PedidoIncompleto, interpretar
+from interprete import Pedido, PedidoIncompleto, interpretar
 
 CARPETA = Path(__file__).parent
 load_dotenv(CARPETA / ".env")
@@ -92,6 +93,18 @@ class Propuesta:
     acepta_superposicion: bool = False
 
 
+@dataclass(frozen=True)
+class Duda:
+    """Hay dos turnos posibles, hoy y en 7 días, y ella tiene que decir cuál es."""
+    pedido: Pedido
+    turnos: list[calendario.Evento]
+    accion: str = "elegir"
+
+    @property
+    def opciones(self) -> list[datetime]:
+        return [e.inicio for e in self.turnos]
+
+
 # ---------- Textos ----------
 
 def fecha_hora(t: datetime) -> str:
@@ -114,6 +127,17 @@ def lista_por_dia(turnos: list[datetime]) -> str:
         f"{DIAS[dia.weekday()].capitalize()} {dia:%d/%m}: " + ", ".join(f"{t:%H:%M}" for t in grupo)
         for dia, grupo in groupby(turnos, key=lambda t: t.date())
     )
+
+
+def lista_de_turnos(dia, eventos, fichas) -> str:
+    """El día como título y un renglón por turno."""
+    lineas = [f"{DIAS[dia.weekday()].capitalize()} {dia:%d/%m}:"]
+    for e in eventos:
+        ficha = ficha_del_turno(e.titulo, fichas)
+        desde, hasta = e.inicio.astimezone(ZONA), e.fin.astimezone(ZONA)
+        lineas.append(f"• {desde:%H:%M} a {hasta:%H:%M}: {nombre_de(e, ficha) or 'sin título'}"
+                      f"{hora_alla(e.inicio, ficha)}")
+    return "\n".join(lineas if eventos else [*lineas, "No tenés turnos."])
 
 
 def nombre_de(evento, ficha) -> str:
@@ -156,6 +180,7 @@ async def inicio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "Mandame un audio o un texto, por ejemplo:\n"
             "• Me canceló Juan Pérez el martes\n"
+            "• ¿Qué turnos tengo mañana?\n"
             "• ¿Qué huecos tengo el jueves a la tarde?\n"
             "• Reagendame a Juan Pérez para la semana que viene\n"
             "• Pasá a Juan Pérez del martes al jueves a las 10\n"
@@ -195,22 +220,29 @@ def leer_fichas() -> list:
     return pacientes.cargar(PACIENTES, ZONA)
 
 
-async def encontrar_turno(responder, pedido, ahora: datetime):
-    """El próximo turno del paciente (del día pedido, si lo dijo), o None tras avisar."""
+async def encontrar_turnos(responder, pedido, ahora: datetime) -> list[calendario.Evento]:
+    """El próximo turno del paciente (del día pedido, si lo dijo), o ninguno tras avisar.
+
+    Devuelve dos solo si no se sabe si habla del de hoy o del de la semana próxima.
+    """
     proximos = await leer_eventos(ahora, ahora + timedelta(days=DIAS_BUSQUEDA))
-    encontrados = turnos_de(pedido.paciente, proximos, pedido.origen, ZONA)
+    fechas = [pedido.origen, pedido.otra_fecha] if pedido.otra_fecha else [pedido.origen]
+    por_fecha = [turnos_de(pedido.paciente, proximos, fecha, ZONA) for fecha in fechas]
     if pedido.accion == "cancelar" and pedido.inicio:
-        encontrados = [e for e in encontrados if e.inicio == pedido.inicio]
+        hora = pedido.inicio.time()  # El día ya lo filtró turnos_de.
+        por_fecha = [[e for e in turnos if e.inicio.astimezone(ZONA).time() == hora] for turnos in por_fecha]
+    encontrados = [e for turnos in por_fecha for e in turnos]
     if not encontrados:
-        cuando = f" el {pedido.origen:%d/%m}" if pedido.origen else ""
+        cuando = " ni el ".join(f"{fecha:%d/%m}" for fecha in fechas if fecha)
+        cuando = f" el {cuando}" if cuando else ""
         await responder(f"No encontré ningún turno de {pedido.paciente}{cuando}.")
-        return None
+        return []
     titulos = sorted({e.titulo for e in encontrados})
     if len(titulos) > 1:
         await responder("Encontré más de uno:\n" + "\n".join(titulos) +
                         "\nDecímelo de nuevo con nombre y apellido.")
-        return None
-    return encontrados[0]
+        return []
+    return [turnos[0] for turnos in por_fecha if turnos]
 
 
 async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: str) -> None:
@@ -226,19 +258,58 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
         await responder(f"Hay un error en la planilla de pacientes:\n{error}")
         return
 
-    if pedido.accion == "cancelar":
-        evento = await encontrar_turno(responder, pedido, ahora)
-        if evento:
-            await ofrecer(responder, context,
-                          f"¿Cancelo este turno?\n\n{evento.titulo}\n{fecha_hora(evento.inicio).capitalize()}",
-                          Propuesta("cancelar", evento.titulo, [evento.inicio], evento.fin - evento.inicio, evento))
+    if pedido.accion == "turnos":
+        await mostrar_turnos(responder, pedido, fichas)
         return
 
-    evento, encabezado = None, ""
-    if pedido.accion == "mover":
-        evento = await encontrar_turno(responder, pedido, ahora)
-        if evento is None:
+    evento = None
+    if pedido.accion in ("cancelar", "mover"):
+        turnos = await encontrar_turnos(responder, pedido, ahora)
+        if not turnos:
             return
+        if len(turnos) > 1:
+            hoy, proximo = turnos
+            await ofrecer(responder, context,
+                          f"{hoy.titulo}\n¿Cuál de los dos turnos?\n\n"
+                          f"• El de hoy, {fecha_hora(hoy.inicio)}\n"
+                          f"• El de la semana que viene, {fecha_hora(proximo.inicio)}",
+                          Duda(pedido, turnos))
+            return
+        evento = turnos[0]
+        if evento.inicio.astimezone(ZONA).date() == pedido.otra_fecha:
+            await responder("Para hoy no encontré un turno pendiente. Te muestro el de la semana que viene.")
+    await proponer_cambio(responder, context, pedido, evento, fichas, ahora)
+
+
+async def mostrar_turnos(responder, pedido, fichas) -> None:
+    """Responde "¿qué turnos tengo mañana?". Solo lee el calendario."""
+    ultimo = pedido.otra_fecha or pedido.hasta
+    eventos = await leer_eventos(
+        datetime.combine(pedido.desde, time.min, tzinfo=ZONA),
+        datetime.combine(ultimo + timedelta(days=1), time.min, tzinfo=ZONA),
+    )
+    if pedido.otra_fecha:  # "El martes", siendo martes: se muestran los dos.
+        dias = [pedido.desde, pedido.otra_fecha]
+    else:
+        dias = [pedido.desde + timedelta(days=n) for n in range((pedido.hasta - pedido.desde).days + 1)]
+    por_dia = [(dia, turnos_del_dia(eventos, dia, pedido.momento, ZONA)) for dia in dias]
+    if pedido.desde != pedido.hasta:  # En una semana, los días vacíos no se nombran.
+        por_dia = [(dia, turnos) for dia, turnos in por_dia if turnos]
+    texto = "\n\n".join(lista_de_turnos(dia, turnos, fichas) for dia, turnos in por_dia)
+    franja = {"manana": " a la mañana", "tarde": " a la tarde", "noche": " a la noche"}.get(pedido.momento, "")
+    await responder(f"Tus turnos{franja}:\n\n{texto}" if texto else f"No tenés turnos{franja} en esos días.")
+
+
+async def proponer_cambio(responder, context, pedido, evento, fichas, ahora: datetime) -> None:
+    """Ofrece el cambio con botones. `evento` es el turno a cancelar o mover, si lo hay."""
+    if pedido.accion == "cancelar":
+        await ofrecer(responder, context,
+                      f"¿Cancelo este turno?\n\n{evento.titulo}\n{fecha_hora(evento.inicio).capitalize()}",
+                      Propuesta("cancelar", evento.titulo, [evento.inicio], evento.fin - evento.inicio, evento))
+        return
+
+    encabezado = ""
+    if evento:
         ficha = ficha_del_turno(evento.titulo, fichas)
         paciente, duracion = nombre_de(evento, ficha), evento.fin - evento.inicio
         encabezado = f"{evento.titulo}\nAhora: {fecha_hora(evento.inicio)}\n\n"
@@ -293,13 +364,13 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
                   Propuesta("mover" if evento else "agendar", paciente, libres[:MAX_BOTONES], duracion, evento))
 
 
-def guardar(context, propuesta: Propuesta) -> str:
+def guardar(context, propuesta: Propuesta | Duda) -> str:
     clave = uuid4().hex[:12]
     context.user_data.setdefault("pendientes", {})[clave] = propuesta
     return clave
 
 
-async def ofrecer(responder, context, texto: str, propuesta: Propuesta) -> None:
+async def ofrecer(responder, context, texto: str, propuesta: Propuesta | Duda) -> None:
     clave = guardar(context, propuesta)
     if len(propuesta.opciones) == 1:
         filas = [[InlineKeyboardButton("Confirmar", callback_data=f"{clave}:0")]]
@@ -327,6 +398,17 @@ async def responder_boton(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return await _editar_vencido(consulta)
     if eleccion == "no":
         await consulta.edit_message_text("Listo, no cambié nada.")
+        return
+
+    if isinstance(propuesta, Duda):  # Eligió cuál turno; todavía falta que confirme el cambio.
+        elegido = propuesta.turnos[int(eleccion)]
+        try:
+            await proponer_cambio(consulta.message.reply_text, context, propuesta.pedido, elegido,
+                                  leer_fichas(), datetime.now(ZONA))
+        except Exception:
+            pendientes[clave] = propuesta  # Así puede volver a tocar el botón.
+            raise
+        await consulta.edit_message_text(f"{elegido.titulo}, {fecha_hora(elegido.inicio)}")
         return
 
     inicio, evento = propuesta.opciones[int(eleccion)], propuesta.evento

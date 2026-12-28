@@ -1,6 +1,7 @@
 """Convierte un pedido en español ("pasame a Juan al jueves a las 4") en datos.
 
-Reconoce cuatro acciones: agendar, mover, cancelar y consultar turnos libres.
+Reconoce cinco acciones: agendar, mover, cancelar, consultar los huecos libres y
+consultar los turnos ya agendados.
 
 Usa reglas y no un modelo de lenguaje: es gratis, predecible, fácil de testear
 y los nombres de los pacientes no salen de la computadora.
@@ -18,13 +19,16 @@ class PedidoIncompleto(ValueError):
 
 @dataclass(frozen=True)
 class Pedido:
-    accion: str  # "agendar", "mover", "cancelar" o "libres"
+    accion: str  # "agendar", "mover", "cancelar", "libres" o "turnos"
     paciente: str | None
     inicio: datetime | None  # None: no dijo la hora, hay que ofrecerle huecos.
-    desde: date  # Días en los que buscar huecos, ambos incluidos.
+    desde: date  # Días en los que buscar huecos o turnos, ambos incluidos.
     hasta: date
     momento: str | None = None  # "manana", "tarde" o "noche"
     origen: date | None = None  # "el turno DEL MARTES": qué día es el que se mueve.
+    # Si hoy es martes, "el martes" puede ser hoy o dentro de 7 días. Cuando hay esa duda,
+    # `origen` (o `desde`, en una consulta) es hoy y acá va la otra posibilidad.
+    otra_fecha: date | None = None
 
 
 DIAS = ["lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo"]
@@ -63,8 +67,10 @@ RE_MOMENTO = re.compile(r"\b(?:a|por|en|de)\s+la\s+(?P<momento>manana|tarde|noch
 RE_DIA_MES = re.compile(rf"\b(?P<d>{_NUM})\s+de\s+(?P<m>{'|'.join(MESES)})\b")
 RE_BARRAS = re.compile(r"\b(?P<d>\d{1,2})/(?P<m>\d{1,2})\b")
 RE_EL_DIA = re.compile(rf"\b[ea]l\s+(?:dia\s+)?(?:(?:{'|'.join(DIAS)})\s+)?(?P<d>{_NUM})\b")
+# "antes" y "despues" guardan si aclaró que es el próximo: "el próximo martes", "el martes que viene".
 RE_SEMANA = re.compile(
-    rf"\b(?:el\s+)?(?:proximo\s+)?(?P<dia>{'|'.join(DIAS)})\b(?:\s+(?:que\s+viene|proximo)\b)?"
+    rf"\b(?:el\s+)?(?P<antes>proximo\s+)?(?P<dia>{'|'.join(DIAS)})\b"
+    r"(?P<despues>\s+(?:que\s+viene|proximo)\b)?"
 )
 RE_RELATIVO = re.compile(r"\b(?P<rel>pasado\s+manana|manana|hoy)\b")
 
@@ -78,8 +84,22 @@ RE_CANCELAR = re.compile(
 RE_LIBRES = re.compile(
     r"\b(?:libres?|huecos?|disponib\w*|espacios?|lugar(?:es)?|que\s+horarios?|cuando\s+puedo)\b"
 )
+# Preguntas por lo ya agendado. Solo al principio de la frase, para no confundirlas con
+# "anotame a Juan el jueves que viene" o "tengo que anotar a Ana".
+RE_TURNOS = re.compile(
+    r"^\W*(?:(?:hola|buenas|buen\s+dia|bueno|che|y|a\s+ver|por\s+favor|decime|mostrame|contame"
+    r"|quiero\s+(?:ver|saber))\b\W*)*"
+    r"(?:(?:que|cuales\s+son|cuantos|cuantas)\s+(?:(?:mis|los|las)\s+)?"
+    r"(?:turnos?|pacientes?|sesion(?:es)?|citas?|consultas?)"
+    r"|(?:que|(?:a\s+)?quien(?:es)?)\s+(?:tengo|hay|atiendo|me\s+toca)"
+    r"|quien(?:es)?\s+vienen?"
+    r"|(?:mis|los)\s+(?:turnos|pacientes)"
+    r"|mi\s+agenda"
+    r"|tengo\s+(?:algun\s+)?(?:turnos?|pacientes?|algo|a\s+alguien))\b"
+)
 RE_ORIGEN = re.compile(
-    rf"\bdel?\s+(?P<dia>{'|'.join(DIAS)}|pasado\s+manana|manana|hoy)\b"
+    rf"\bdel?\s+(?P<antes>proximo\s+)?(?P<dia>{'|'.join(DIAS)}|pasado\s+manana|manana|hoy)\b"
+    r"(?P<despues>\s+(?:que\s+viene|proximo)\b)?"
     rf"(?:\s+a\s+las?\s+{_NUM}\b(?:\s+y\s+(?:media|cuarto)\b|:\d{{2}})?)?"
 )
 RE_SEMANA_PROXIMA = re.compile(
@@ -94,7 +114,7 @@ CORTES = {"que", "porque", "pero", "si", "cuando", "no"}
 RELLENO = set(
     "hola bueno che por favor gracias anotame anota anotar agendame agenda agendar "
     "poneme pone ponele poner reservame reserva reservar dame dale haceme necesito quiero "
-    "que me le turno turnos sesion cita consulta un una a al para con el la los de del en y "
+    "que me le este turno turnos sesion cita consulta un una a al para con el la los de del en y "
     "paciente nuevo nueva dia es eh ok otro otra horario hora sacame podes podrias".split()
 )
 
@@ -208,6 +228,21 @@ def _buscar_fecha(norm: str, hoy: date) -> tuple[date | None, str]:
     return None, norm
 
 
+def _aclara_proximo(m: re.Match) -> bool:
+    """¿Dijo "el próximo martes" o "el martes que viene"?"""
+    return bool(m["antes"] or m["despues"])
+
+
+def _puede_ser_hoy(norm: str, hoy: date) -> bool:
+    """¿Nombró el día de la semana de hoy, sin aclarar si es hoy o el próximo?"""
+    m = RE_SEMANA.search(norm)
+    if not m or DIAS.index(m["dia"]) != hoy.weekday() or _aclara_proximo(m):
+        return False
+    # "El martes 29", "hoy martes" o "el martes de la semana que viene" no dejan dudas.
+    aclaraciones = (RE_DIA_MES, RE_BARRAS, RE_EL_DIA, RE_RELATIVO, RE_SEMANA_PROXIMA)
+    return not any(r.search(norm) for r in aclaraciones)
+
+
 def _buscar_rango(norm: str, hoy: date) -> tuple[tuple[date, date] | None, str]:
     """Días pedidos: uno solo ("el martes") o una semana."""
     lunes = hoy - timedelta(days=hoy.weekday())
@@ -224,15 +259,22 @@ def _buscar_rango(norm: str, hoy: date) -> tuple[tuple[date, date] | None, str]:
     return ((fecha, fecha) if fecha else None), norm
 
 
-def _buscar_origen(norm: str, hoy: date) -> tuple[date | None, str]:
+def _buscar_origen(norm: str, hoy: date) -> tuple[date | None, date | None, str]:
+    """Devuelve (día del turno a mover, otra fecha posible si hay duda, texto restante)."""
     m = RE_ORIGEN.search(norm)
     if not m:
-        return None, norm
+        return None, None, norm
+    otra = None
     if m["dia"] in DIAS:
-        fecha = hoy + timedelta(days=(DIAS.index(m["dia"]) - hoy.weekday()) % 7)
+        faltan = (DIAS.index(m["dia"]) - hoy.weekday()) % 7
+        if faltan == 0 and _aclara_proximo(m):
+            faltan = 7
+        elif faltan == 0:
+            otra = hoy + timedelta(days=7)
+        fecha = hoy + timedelta(days=faltan)
     else:
         fecha = hoy + timedelta(days={"hoy": 0, "manana": 1}.get(m["dia"], 2))
-    return fecha, _tapar(norm, m.span())
+    return fecha, otra, _tapar(norm, m.span())
 
 
 def _buscar_paciente(original: str, norm: str) -> str:
@@ -270,19 +312,25 @@ def interpretar(texto: str, ahora: datetime) -> Pedido:
     norm = _normalizar(original)
     hoy = ahora.date()
 
-    accion, origen = "agendar", None
+    accion, origen, otra_fecha = "agendar", None, None
     if m := RE_MOVER.search(norm):
         accion = "mover"
         norm = _tapar(norm, m.span())
-        origen, norm = _buscar_origen(norm, hoy)
+        origen, otra_fecha, norm = _buscar_origen(norm, hoy)
     elif m := RE_CANCELAR.search(norm):
         accion = "cancelar"
         norm = _tapar(norm, m.span())
     elif RE_LIBRES.search(norm):
         accion = "libres"
+    elif RE_TURNOS.search(norm):
+        accion = "turnos"
 
     hora, momento, norm = _buscar_hora(norm)
+    puede_ser_hoy = accion in ("cancelar", "turnos") and _puede_ser_hoy(norm, hoy)
     rango, norm = _buscar_rango(norm, hoy)
+    if puede_ser_hoy and rango:
+        # _buscar_rango eligió el de la semana próxima: queda como segunda opción.
+        otra_fecha, rango = rango[0], (hoy, hoy)
     un_dia = rango is not None and rango[0] == rango[1]
 
     if accion == "cancelar":
@@ -292,7 +340,11 @@ def interpretar(texto: str, ahora: datetime) -> Pedido:
             raise PedidoIncompleto("Decime qué día es el turno. Por ejemplo: «el martes».")
         origen = rango[0] if rango else None
         inicio = datetime.combine(origen, time(*hora), tzinfo=ahora.tzinfo) if hora else None
-        return Pedido("cancelar", paciente, inicio, hoy, hoy, None, origen)
+        return Pedido("cancelar", paciente, inicio, hoy, hoy, None, origen, otra_fecha)
+
+    if accion == "turnos":  # Se muestra el día completo, aunque diga una hora.
+        desde, hasta = rango or (hoy, hoy + timedelta(days=7))
+        return Pedido("turnos", None, None, desde, hasta, momento, None, otra_fecha)
 
     if accion == "libres":
         paciente = _paciente_con_mayuscula(original, norm)
@@ -311,4 +363,4 @@ def interpretar(texto: str, ahora: datetime) -> Pedido:
             raise PedidoIncompleto(f"Las {inicio:%H:%M} del {inicio:%d/%m} ya pasaron.")
 
     desde, hasta = rango or (hoy, hoy + timedelta(days=7))
-    return Pedido(accion, paciente, inicio, desde, hasta, momento, origen)
+    return Pedido(accion, paciente, inicio, desde, hasta, momento, origen, otra_fecha)
