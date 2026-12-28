@@ -142,6 +142,15 @@ def fichas_del_turno(titulo: str, fichas, dicho: str | None = None) -> Coinciden
     return Coincidencias(buscar(dicho, posibles.lista, lambda f: f.nombre).lista, posibles.seguras)
 
 
+def turnos_del_dia(eventos, dia: date, momento: str | None, zona) -> list:
+    """Lo agendado ese día y, si se pidió, solo a la mañana, a la tarde o a la noche."""
+    return [
+        e for e in eventos
+        if e.inicio.astimezone(zona).date() == dia
+        and _en_momento(e.inicio.astimezone(zona).hour, momento)
+    ]
+
+
 def fichas_por_nombre(nombre: str, fichas) -> Coincidencias:
     """Las fichas que pueden ser de quien se nombró («Ana» encuentra a «Ana Gómez»)."""
     return buscar(nombre, fichas, lambda f: f.nombre)

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -37,6 +38,7 @@ from agenda import (
     se_pisa,
     sugerir_adelantos,
     turnos_de,
+    turnos_del_dia,
     turnos_libres,
     un_turno_por_persona,
 )
@@ -52,6 +54,9 @@ DURACION = int(os.getenv("DURACION_MINUTOS", "50"))
 DURACION_PAREJA = int(os.getenv("DURACION_PAREJA_MINUTOS", "90"))
 MODELO = os.getenv("MODELO_WHISPER", "small")
 AUTORIZADOS = {int(x) for x in os.getenv("USUARIOS_AUTORIZADOS", "").split(",") if x.strip()}
+# A quién avisarle por Telegram cuando hay que renovar el permiso de Google.
+RESPONSABLE = int(os.getenv("RESPONSABLE_ID") or 0)
+RESPONSABLE_NOMBRE = os.getenv("RESPONSABLE_NOMBRE") or "quien mantiene el bot"
 PACIENTES = CARPETA / os.getenv("PACIENTES_ARCHIVO", "pacientes.csv")
 
 HORARIO_POR_DEFECTO = {
@@ -70,6 +75,7 @@ HORARIO = leer_horario(
 )
 MAX_BOTONES = 12
 MAX_SUGERENCIAS = 4
+AVISAR_CADA = timedelta(hours=12)  # Para no repetirle el aviso al responsable en cada mensaje.
 DIAS_BUSQUEDA = 60  # Hasta dónde mirar para encontrar el turno de un paciente.
 DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 ETIQUETAS = {"comodin": "comodín", "confianza": "de confianza", "normal": "", "fijo": "fijo"}
@@ -115,11 +121,29 @@ def hora_alla(t: datetime, ficha) -> str:
     return f" ({alla:%H:%M} en {ficha.zona.key.split('/')[-1].replace('_', ' ')})"
 
 
+def boton_de(t: datetime) -> str:
+    t = t.astimezone(ZONA)
+    return f"{DIAS[t.weekday()][:3]} {t:%d/%m %H:%M}"
+
+
 def lista_por_dia(turnos: list[datetime]) -> str:
     return "\n".join(
         f"{DIAS[dia.weekday()].capitalize()} {dia:%d/%m}: " + ", ".join(f"{t:%H:%M}" for t in grupo)
         for dia, grupo in groupby(turnos, key=lambda t: t.date())
     )
+
+
+def lista_de_turnos(dia, eventos, fichas) -> str:
+    """El día como título y un renglón por turno."""
+    lineas = [f"{DIAS[dia.weekday()].capitalize()} {dia:%d/%m}:"]
+    for e in eventos:
+        posibles = fichas_del_turno(e.titulo, fichas)
+        # Si no se sabe de quién es, queda como está escrito en el calendario.
+        ficha = posibles.lista[0] if posibles.lista and not hay_que_preguntar(posibles) else None
+        desde, hasta = e.inicio.astimezone(ZONA), e.fin.astimezone(ZONA)
+        lineas.append(f"• {desde:%H:%M} a {hasta:%H:%M}: {nombre_aclarado(e, ficha) or 'sin título'}"
+                      f"{hora_alla(e.inicio, ficha)}")
+    return "\n".join(lineas if eventos else [*lineas, "No tenés turnos."])
 
 
 def nombre_en_calendario(evento) -> str:
@@ -172,6 +196,7 @@ async def inicio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "Mandame un audio o un texto, por ejemplo:\n"
             "• Me canceló Juan Pérez el martes\n"
+            "• ¿Qué turnos tengo mañana?\n"
             "• ¿Qué huecos tengo el jueves a la tarde?\n"
             "• Reagendame a Juan Pérez para la semana que viene\n"
             "• Pasá a Juan Pérez del martes al jueves a las 10\n"
@@ -212,12 +237,34 @@ def leer_fichas() -> list:
 
 
 async def buscar_turnos(pedido, fichas, ahora: datetime):
-    """El próximo turno de cada persona que puede ser la nombrada (del día pedido, si lo dijo)."""
-    proximos = await leer_eventos(ahora, ahora + timedelta(days=DIAS_BUSQUEDA))
+    """El próximo turno de cada persona que puede ser la nombrada, y si el nombre coincide.
+
+    Si dijo el día, solo los de ese día. Si no se sabe si habla de hoy o de la semana
+    próxima, puede haber dos por persona.
+    """
+    turnos = await leer_eventos(ahora, ahora + timedelta(days=DIAS_BUSQUEDA))
     if pedido.accion == "cancelar" and pedido.inicio:
-        proximos = [e for e in proximos if e.inicio == pedido.inicio]
-    encontrados = turnos_de(pedido.paciente, proximos, pedido.origen, ZONA)
-    return un_turno_por_persona(encontrados.lista, fichas), encontrados.seguras
+        turnos = [e for e in turnos if e.inicio.astimezone(ZONA).time() == pedido.inicio.time()]
+    fechas = fechas_de(pedido)
+    if fechas:
+        turnos = [e for e in turnos if e.inicio.astimezone(ZONA).date() in fechas]
+    encontrados = turnos_de(pedido.paciente, turnos, None, ZONA)
+    por_fecha = [[e for e in encontrados.lista if e.inicio.astimezone(ZONA).date() == f] for f in fechas]
+    return (
+        [e for grupo in por_fecha or [encontrados.lista] for e in un_turno_por_persona(grupo, fichas)],
+        encontrados.seguras,
+    )
+
+
+def son_hoy_y_la_proxima(turnos, pedido) -> bool:
+    """Si es la misma persona y la única duda es cuál de los dos días."""
+    dias = [e.inicio.astimezone(ZONA).date() for e in turnos]
+    return dias == [pedido.origen, pedido.otra_fecha] and len({palabras(e.titulo) for e in turnos}) == 1
+
+
+def fechas_de(pedido) -> list:
+    """Los días de los que puede estar hablando; vacío si no dijo ninguno."""
+    return [f for f in (pedido.origen, pedido.otra_fecha) if f]
 
 
 async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: str) -> None:
@@ -233,15 +280,34 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
         await responder(f"Hay un error en la planilla de pacientes:\n{error}")
         return
 
+    if pedido.accion == "turnos":
+        await mostrar_turnos(responder, pedido, fichas)
+        return
+
     if pedido.accion in ("cancelar", "mover"):
         turnos, seguros = await buscar_turnos(pedido, fichas, ahora)
         if not turnos:
-            cuando = f" el {pedido.origen:%d/%m}" if pedido.origen else ""
+            cuando = " ni el ".join(f"{fecha:%d/%m}" for fecha in fechas_de(pedido))
+            cuando = f" el {cuando}" if cuando else ""
             await responder(f"No encontré ningún turno de {pedido.paciente}{cuando}.")
-        elif len(turnos) == 1:
+            return
+        if all(e.inicio.astimezone(ZONA).date() == pedido.otra_fecha for e in turnos):
+            await responder("Para hoy no encontré un turno pendiente. Te muestro el de la semana que viene.")
+        if len(turnos) == 1:
             aviso = "" if seguros else (
                 f"⚠️ No encontré «{pedido.paciente}» tal cual. Fijate si es este turno.\n\n")
             await seguir_con_turno(responder, context, pedido, fichas, turnos[0], aviso)
+        elif seguros and son_hoy_y_la_proxima(turnos, pedido):
+            hoy, proximo = turnos
+            await preguntar(
+                responder, context,
+                f"{hoy.titulo}\n¿Cuál de los dos turnos?\n\n"
+                f"• El de hoy, {fecha_hora(hoy.inicio)}\n"
+                f"• El de la semana que viene, {fecha_hora(proximo.inicio)}",
+                [(boton_de(e.inicio), e) for e in turnos],
+                lambda evento: seguir_con_turno(responder, context, pedido, fichas, evento),
+                salir="Cancelar",
+            )
         else:
             await preguntar(
                 responder, context, f"¿Cuál es el turno de {pedido.paciente}?",
@@ -257,6 +323,25 @@ async def proponer(update: Update, context: ContextTypes.DEFAULT_TYPE, texto: st
         responder, context, f"¿Quién es {pedido.paciente}?", fichas_por_nombre(pedido.paciente, fichas),
         lambda ficha: ofrecer_horarios(responder, context, pedido, ficha),
     )
+
+
+async def mostrar_turnos(responder, pedido, fichas) -> None:
+    """Responde "¿qué turnos tengo mañana?". Solo lee el calendario."""
+    ultimo = pedido.otra_fecha or pedido.hasta
+    eventos = await leer_eventos(
+        datetime.combine(pedido.desde, time.min, tzinfo=ZONA),
+        datetime.combine(ultimo + timedelta(days=1), time.min, tzinfo=ZONA),
+    )
+    if pedido.otra_fecha:  # "El martes", siendo martes: se muestran los dos.
+        dias = [pedido.desde, pedido.otra_fecha]
+    else:
+        dias = [pedido.desde + timedelta(days=n) for n in range((pedido.hasta - pedido.desde).days + 1)]
+    por_dia = [(dia, turnos_del_dia(eventos, dia, pedido.momento, ZONA)) for dia in dias]
+    if pedido.desde != pedido.hasta:  # En una semana, los días vacíos no se nombran.
+        por_dia = [(dia, turnos) for dia, turnos in por_dia if turnos]
+    texto = "\n\n".join(lista_de_turnos(dia, turnos, fichas) for dia, turnos in por_dia)
+    franja = {"manana": " a la mañana", "tarde": " a la tarde", "noche": " a la noche"}.get(pedido.momento, "")
+    await responder(f"Tus turnos{franja}:\n\n{texto}" if texto else f"No tenés turnos{franja} en esos días.")
 
 
 async def seguir_con_turno(responder, context, pedido, fichas, evento, aviso: str = "") -> None:
@@ -345,14 +430,14 @@ def guardar(context, propuesta: Propuesta | Pregunta) -> str:
     return clave
 
 
-async def preguntar(responder, context, texto: str, opciones, seguir, ninguna=None) -> None:
+async def preguntar(responder, context, texto: str, opciones, seguir, ninguna=None, salir="Dejarlo así") -> None:
     """Un botón por candidato. `ninguna` es la opción de que no sea ninguno de ellos."""
     if len(opciones) > MAX_BOTONES:
         texto += "\nSon muchos: te muestro los primeros. Si no está, decímelo con nombre, apellido y día."
     opciones = opciones[:MAX_BOTONES] + ([ninguna] if ninguna else [])
     clave = guardar(context, Pregunta(opciones, seguir))
     filas = [[InlineKeyboardButton(boton, callback_data=f"{clave}:{i}")] for i, (boton, _) in enumerate(opciones)]
-    filas.append([InlineKeyboardButton("Dejarlo así", callback_data=f"{clave}:no")])
+    filas.append([InlineKeyboardButton(salir, callback_data=f"{clave}:no")])
     await responder(texto, reply_markup=InlineKeyboardMarkup(filas))
 
 
@@ -362,7 +447,7 @@ async def ofrecer(responder, context, texto: str, propuesta: Propuesta) -> None:
         filas = [[InlineKeyboardButton("Confirmar", callback_data=f"{clave}:0")]]
     else:
         botones = [
-            InlineKeyboardButton(f"{DIAS[t.weekday()][:3]} {t:%d/%m %H:%M}", callback_data=f"{clave}:{i}")
+            InlineKeyboardButton(boton_de(t), callback_data=f"{clave}:{i}")
             for i, t in enumerate(propuesta.opciones)
         ]
         filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
@@ -501,7 +586,54 @@ async def _editar_vencido(consulta) -> None:
         )
 
 
+async def avisar_responsable(app: Application, motivo: str) -> bool:
+    """Le cuenta al responsable que hay que renovar el permiso. False si no se pudo."""
+    if not RESPONSABLE:
+        log.warning("RESPONSABLE_ID está vacío: no hay a quién avisarle por Telegram.")
+        return False
+    ahora = datetime.now(ZONA)
+    ultimo = app.bot_data.get("ultimo_aviso_permiso")
+    if ultimo and ahora - ultimo < AVISAR_CADA:
+        return True
+    try:
+        await app.bot.send_message(
+            RESPONSABLE,
+            f"⚠️ El bot de turnos no puede usar Google Calendar.\n{motivo}\n\n"
+            "Para arreglarlo, en la computadora del bot corré:\npython calendario.py\n\n"
+            "No hace falta reiniciar el bot. Si pasa cada 7 días, la app de Google sigue en "
+            "modo de prueba: los pasos para cambiarlo están en el README.",
+        )
+    except TelegramError as error:  # Por ejemplo, si nunca le mandó /start al bot.
+        log.warning("No pude avisarle al responsable por Telegram: %s", error)
+        return False
+    app.bot_data["ultimo_aviso_permiso"] = ahora
+    return True
+
+
+async def revisar_permiso(app: Application) -> None:
+    """Al arrancar: si el permiso venció, avisa y sigue, para poder contestarle a ella."""
+    if not AUTORIZADOS:
+        return
+    try:
+        await asyncio.to_thread(calendario.credenciales)
+    except calendario.PermisoVencido as error:
+        log.error("%s El bot arranca igual, pero sin calendario. Corré: python calendario.py", error)
+        await avisar_responsable(app, str(error))
+
+
 async def ante_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, calendario.PermisoVencido):
+        log.error("%s Corré: python calendario.py", context.error)
+        avisado = await avisar_responsable(context.application, str(context.error))
+        if isinstance(update, Update) and update.effective_message:
+            pedido = (f"Ya le avisé a {RESPONSABLE_NOMBRE} para que lo arregle." if avisado
+                      else f"Avisale a {RESPONSABLE_NOMBRE} así lo arregla.")
+            await update.effective_message.reply_text(
+                "No puedo entrar a Google Calendar porque hay que renovar el permiso. No es por algo que "
+                f"hayas hecho.\n\n{pedido} Lo que no tenga un ✅ no quedó hecho: "
+                "pedímelo de nuevo cuando esté arreglado."
+            )
+        return
     log.error("Error atendiendo un mensaje", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message:
         await update.effective_message.reply_text(
@@ -510,7 +642,7 @@ async def ante_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 def crear_app(token: str) -> Application:
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(revisar_permiso).build()
     app.add_handler(CommandHandler("start", inicio))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, recibir_audio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, recibir_texto))
@@ -523,9 +655,7 @@ def main() -> None:
     token = os.getenv("TELEGRAM_TOKEN")
     if not token:
         raise SystemExit("Falta TELEGRAM_TOKEN en el archivo .env")
-    if AUTORIZADOS:
-        calendario.autorizar()
-    else:
+    if not AUTORIZADOS:
         log.warning("USUARIOS_AUTORIZADOS está vacío: el bot solo va a responder tu ID.")
     try:
         log.info("Pacientes cargados: %d", len(leer_fichas()))
